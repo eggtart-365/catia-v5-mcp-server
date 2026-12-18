@@ -11,7 +11,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from jsonschema import ValidationError, validate
+from jsonschema import ValidationError
+from jsonschema.validators import validator_for
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
@@ -24,8 +25,8 @@ from catia_mcp.tools.document import DocumentTools
 from catia_mcp.tools.drawing import DraftingTools
 from catia_mcp.tools.export import ExportTools
 from catia_mcp.tools.gsd import GSDTools
-from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.kinematics import KinematicsTools
+from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.measurement import MeasurementTools
 from catia_mcp.tools.part_design import PartDesignTools
 from catia_mcp.tools.sketcher import SketcherTools
@@ -142,6 +143,13 @@ class CATIAMCPServer:
                     continue
                 self._tool_router[name] = module
                 self._schemas[name] = definition["inputSchema"]
+        # jsonschema.validate rechecks the schema on every call. Schemas are
+        # fixed for the lifetime of this server, so prepare validators once.
+        self._validators = {}
+        for name, schema in self._schemas.items():
+            validator = validator_for(schema)
+            validator.check_schema(schema)
+            self._validators[name] = validator(schema)
         self._setup_handlers()
 
     def _setup_handlers(self) -> None:
@@ -184,16 +192,18 @@ class CATIAMCPServer:
                 )
             return failure("UNKNOWN_TOOL", f"Unknown tool: {name}", "validate", False, name)
         try:
-            validate(arguments, self._schemas[name])
+            self._validators[name].validate(arguments)
         except ValidationError as error:
             return failure("INVALID_ARGUMENT", error.message, "validate", False, name)
-        logger.info("Tool call: %s(%s)", name, arguments)
+        logger.info("Tool call: %s", name)
+        logger.debug("Tool arguments: %s", arguments)
         stage = "connect"
         try:
-            if name not in {"catia_connect", "catia_disconnect"}:
-                self.connection.ensure_connected()
-            stage = "connect" if name == "catia_connect" else "execute"
-            result = module.execute(name, arguments)
+            with self.connection.operation():
+                if name not in {"catia_connect", "catia_disconnect"}:
+                    self.connection.ensure_connected()
+                stage = "connect" if name == "catia_connect" else "execute"
+                result = module.execute(name, arguments)
             if isinstance(result, dict):
                 logger.info("Tool result: %s %s", name, result.get("code"))
                 return structured_result(result)
@@ -273,7 +283,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--read-only",
         action="store_true",
-        default=os.environ.get("CATIA_MCP_READ_ONLY", "").strip().lower() in {"1", "true", "yes", "on"},
+        default=os.environ.get("CATIA_MCP_READ_ONLY", "").strip().lower()
+        in {"1", "true", "yes", "on"},
         help="Expose only inspection and measurement tools; nothing can be created, "
         "modified, saved or exported (also: CATIA_MCP_READ_ONLY=1)",
     )

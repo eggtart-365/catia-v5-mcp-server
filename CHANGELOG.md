@@ -64,6 +64,17 @@ All notable changes to this project are documented here.
   `OpenEdition()` returning `None` is retried once.
 
 ### Changed
+- Reduce interactive modelling overhead: automatic `Reframe` after edits is
+  disabled by default (`CATIA_MCP_AUTO_FIT=1` restores it). Explicit fit/view
+  commands still fit the geometry.
+- GSD coordinate inputs share one Part/factory/geoset lookup and update with
+  the completed feature, instead of rebuilding each helper point. Failed
+  coordinate operations remove their newly created helper points. Standalone
+  points still update immediately. New geometrical sets use a targeted update.
+- Check connection liveness once per serial tool call, resetting on every
+  exit. Document and geometry handles are not cached across calls.
+- Compile argument validators once at startup and move full argument logging
+  to DEBUG, avoiding repeated schema checks and large point-array log lines.
 - CATIA calls and connection cleanup run serially on one STA worker. Ordinary
   errors and client cancellations do not lock the server; queued calls run after
   the current operation completes. Cancellation does not cancel a COM call.

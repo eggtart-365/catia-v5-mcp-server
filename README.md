@@ -496,6 +496,20 @@ Requires the **DMU Kinematics license**. Live-verified on V5-6R2020 (B30).
 
 ## Troubleshooting
 
+### Slow geometry creation and repeated zoom changes
+
+Automatic fit-to-window after modelling operations is disabled by default.
+Use `catia_fit_all` or `catia_set_view` when you want to frame the geometry.
+To restore automatic fitting after edits, set `CATIA_MCP_AUTO_FIT=1` in the
+server's environment and restart the MCP process.
+
+GSD tools append coordinate points without rebuilding each one. The completed
+line, plane, circle or spline is updated once, including its dependencies.
+Standalone point creation still updates its point before returning. A new
+geometrical set updates its container rather than rebuilding the whole part.
+Connection liveness is checked once per serial tool call, with a fresh check
+on the next call. Active documents and geometry are resolved when needed.
+
 ### Structured tool errors and cancellation
 
 Errors returned by the server boundary for all tools now set MCP

@@ -7,6 +7,8 @@ Supports connecting to a running instance or launching a new one.
 from __future__ import annotations
 
 import logging
+import os
+from contextlib import contextmanager
 from typing import Any
 
 logger = logging.getLogger("catia_mcp")
@@ -88,6 +90,11 @@ class CATIAConnection:
     def __init__(self) -> None:
         self.app: Any | None = None
         self._initialized_com = False
+        self._operation_depth = 0
+        self._connection_checked = False
+        self.auto_fit = os.environ.get("CATIA_MCP_AUTO_FIT", "").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
 
     @property
     def is_connected(self) -> bool:
@@ -100,6 +107,7 @@ class CATIAConnection:
             return True
         except Exception:
             self.app = None
+            self._connection_checked = False
             return False
 
     def connect(self) -> str:
@@ -147,6 +155,7 @@ class CATIAConnection:
 
     def disconnect(self) -> str:
         """Disconnect from CATIA V5 (does not close CATIA)."""
+        self._connection_checked = False
         if self.app is not None:
             self.app = None
         if self._initialized_com:
@@ -159,8 +168,26 @@ class CATIAConnection:
 
     def ensure_connected(self) -> None:
         """Ensure we have an active CATIA connection, connecting if needed."""
+        if self._operation_depth and self._connection_checked:
+            return
         if not self.is_connected:
             self.connect()
+        self._connection_checked = bool(self._operation_depth)
+
+    @contextmanager
+    def operation(self):
+        """Check COM liveness once per serial tool call, never across calls.
+
+        Document and geometry handles are deliberately not cached: tools can
+        create, activate or close documents within the same operation.
+        """
+        self._operation_depth += 1
+        try:
+            yield
+        finally:
+            self._operation_depth -= 1
+            if not self._operation_depth:
+                self._connection_checked = False
 
     def _get_version(self) -> str:
         """Get CATIA version string."""
@@ -201,7 +228,13 @@ class CATIAConnection:
         return self.active_document.Selection
 
     def refresh_display(self) -> None:
-        """Refresh the CATIA 3D view."""
+        """Optionally fit after edits; CATIA already redraws updated features.
+
+        Automatic Reframe is expensive and moves the user's camera on every
+        edit. Explicit view/fit tools remain unconditional.
+        """
+        if not self.auto_fit:
+            return
         try:
             self.active_window.ActiveViewer.Reframe()
         except Exception:

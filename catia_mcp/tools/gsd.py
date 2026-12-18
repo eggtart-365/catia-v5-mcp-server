@@ -15,9 +15,13 @@ All dimensions are in millimeters, angles in degrees.
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import contextmanager
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+
+logger = logging.getLogger("catia_mcp")
 
 # Origin plane aliases (same convention as sketcher.py)
 PLANE_MAP = {
@@ -663,20 +667,54 @@ class GSDTools:
         part = self.conn.get_active_part()
         return part.CreateReferenceFromObject(self._find_element(name))
 
-    def _point_ref(self, spec: Any) -> Any:
-        """Resolve a point spec (element name or [x, y, z]) to a Reference.
+    @contextmanager
+    def _point_refs(self, specs: list[Any]):
+        """Append coordinate points, then update them with their consumer.
 
-        Coordinates create a new point feature in the active geoset.
+        UpdateObject on the finished line/plane/spline/circle recomputes its
+        dependencies. Resolving the Part, factory and geoset once avoids a
+        tree walk and a point update for every coordinate. Named points are
+        reused, and only points created here are removed after a failure.
         """
-        if isinstance(spec, str):
-            return self._ref(spec)
-        if isinstance(spec, (list, tuple)) and len(spec) == 3:
-            part = self.conn.get_active_part()
-            point = self._factory().AddNewPointCoord(spec[0], spec[1], spec[2])
-            self._get_geoset().AppendHybridShape(point)
-            part.UpdateObject(point)
-            return part.CreateReferenceFromObject(point)
-        raise ValueError(f"Invalid point spec: {spec!r}. Use an element name or [x, y, z].")
+        part = self.conn.get_active_part()
+        factory = part.HybridShapeFactory
+        geoset = None
+        created = []
+        refs = []
+        try:
+            for spec in specs:
+                if isinstance(spec, str):
+                    refs.append(self._ref(spec))
+                elif isinstance(spec, (list, tuple)) and len(spec) == 3:
+                    if geoset is None:
+                        geoset = self._get_geoset()
+                    point = factory.AddNewPointCoord(*spec)
+                    geoset.AppendHybridShape(point)
+                    created.append(point)
+                    refs.append(part.CreateReferenceFromObject(point))
+                else:
+                    raise ValueError(
+                        f"Invalid point spec: {spec!r}. Use an element name or [x, y, z]."
+                    )
+            yield refs
+        except Exception:
+            if created:
+                selection = None
+                try:
+                    selection = part.Parent.Selection
+                    selection.Clear()
+                    for point in created:
+                        selection.Add(point)
+                    selection.Delete()
+                except Exception:
+                    logger.exception("Could not remove coordinate points after GSD failure")
+                finally:
+                    if selection is not None:
+                        try:
+                            selection.Clear()
+                        except Exception:
+                            logger.exception("Could not clear selection after GSD failure")
+            raise
 
     def _safe_update(self, feature: Any) -> None:
         """Update a feature; if CATIA rejects it, delete the broken feature so
@@ -722,7 +760,7 @@ class GSDTools:
         hb.Name = name
         self._active_geoset_name = hb.Name
         try:
-            part.Update()
+            part.UpdateObject(hb)
         except Exception:
             pass
         return f"Geometrical set '{hb.Name}' created and set as active."
@@ -796,10 +834,9 @@ class GSDTools:
 
     def _line(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
-        ref1 = self._point_ref(args["point1"])
-        ref2 = self._point_ref(args["point2"])
-        line = self._factory().AddNewLinePtPt(ref1, ref2)
-        return self._finish(line, args.get("name"), "3D line created between two points.")
+        with self._point_refs([args["point1"], args["point2"]]) as refs:
+            line = self._factory().AddNewLinePtPt(*refs)
+            return self._finish(line, args.get("name"), "3D line created between two points.")
 
     def _plane_offset(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
@@ -815,43 +852,41 @@ class GSDTools:
 
     def _plane_3points(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
-        ref1 = self._point_ref(args["point1"])
-        ref2 = self._point_ref(args["point2"])
-        ref3 = self._point_ref(args["point3"])
-        plane = self._factory().AddNewPlane3Points(ref1, ref2, ref3)
-        return self._finish(plane, args.get("name"), "Plane created through 3 points.")
+        with self._point_refs([args["point1"], args["point2"], args["point3"]]) as refs:
+            plane = self._factory().AddNewPlane3Points(*refs)
+            return self._finish(plane, args.get("name"), "Plane created through 3 points.")
 
     def _spline(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
         points = args["points"]
         closed = args.get("closed", False)
 
-        refs = [self._point_ref(p) for p in points]
-        spline = self._factory().AddNewSpline()
-        for ref in refs:
-            spline.AddPoint(ref)
-        if closed:
-            spline.SetClosing(1)
+        with self._point_refs(points) as refs:
+            spline = self._factory().AddNewSpline()
+            for ref in refs:
+                spline.AddPoint(ref)
+            if closed:
+                spline.SetClosing(1)
 
-        return self._finish(
-            spline, args.get("name"),
-            f"3D spline created through {len(points)} points{' (closed)' if closed else ''}.",
-        )
+            return self._finish(
+                spline, args.get("name"),
+                f"3D spline created through {len(points)} points{' (closed)' if closed else ''}.",
+            )
 
     def _circle(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
-        center_ref = self._point_ref(args["center"])
-        support_ref = self._ref(args["support_plane"])
-        radius = args["radius"]
+        with self._point_refs([args["center"]]) as refs:
+            support_ref = self._ref(args["support_plane"])
+            radius = args["radius"]
 
-        # AddNewCircleCtrRad(center, support, geodesic, radius); limitation 1 = whole circle
-        circle = self._factory().AddNewCircleCtrRad(center_ref, support_ref, False, radius)
-        circle.SetLimitation(1)
+            # AddNewCircleCtrRad(center, support, geodesic, radius); 1 = whole circle
+            circle = self._factory().AddNewCircleCtrRad(refs[0], support_ref, False, radius)
+            circle.SetLimitation(1)
 
-        return self._finish(
-            circle, args.get("name"),
-            f"3D circle created: radius {radius} mm on '{args['support_plane']}'.",
-        )
+            return self._finish(
+                circle, args.get("name"),
+                f"3D circle created: radius {radius} mm on '{args['support_plane']}'.",
+            )
 
     def _project(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
