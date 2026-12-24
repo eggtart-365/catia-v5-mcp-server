@@ -4,7 +4,23 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+- `catia_hole` takes `reverse` (default `false`) to drill in the opposite
+  direction through `Hole.Reverse()`. If CATIA rejects the reversal, the tool
+  reports an error instead of leaving a hole that drills the wrong way.
+  `Reverse()` is a documented method of `Hole` in the V5R19 type library and
+  automation help.
+
 ### Fixed
+- **`catia_hole` ignored `depth`** (#43): on V5 R34 every hole was 10 mm deep
+  while the tool reported the requested value. The depth is now set on
+  `BottomLimit.Dimension` after creation. Live-verified on V5 R34 SP3 with
+  15 and 40 mm holes. Contributed by @Fl0x23 in #44.
+- **`catia_new_part` ignored its `name`**: CATIA V5 rejects `Part.Name`, so
+  every new part kept its default name. The name is now applied through the
+  root product's `PartNumber`, which also names the document. If an open part
+  already uses it, the default name is kept and reported. Live-verified on
+  V5R19 SP2. Contributed by @Fl0x23 in #30.
 - **Moving a component wrote a zero rotation matrix** (found on V5-6R2020
   during the v0.3.0 validation, #22): `Position.GetComponents` fills an
   in/out array that late-bound pywin32 leaves untouched, so
